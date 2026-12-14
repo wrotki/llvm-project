@@ -11,13 +11,13 @@
 // Support for intercepting libdispatch (GCD).
 //===----------------------------------------------------------------------===//
 
-#include "sanitizer_common/sanitizer_common.h"
-#include "interception/interception.h"
-#include "tsan_interceptors.h"
-#include "tsan_rtl.h"
+#include "tsan_interceptors_libdispatch.h"
 
 #include "BlocksRuntime/Block.h"
+#include "interception/interception.h"
 #include "tsan_dispatch_defs.h"
+#include "tsan_interceptors.h"
+#include "tsan_rtl.h"
 
 #if SANITIZER_APPLE
 # include <Availability.h>
@@ -93,26 +93,40 @@ static block_context_t *AllocContext(ThreadState *thr, uptr pc,
   return new_context;
 }
 
-#define GET_QUEUE_SYNC_VARS(context, q)                                  \
-  bool is_queue_serial = q && IsQueueSerial(q);                          \
-  uptr sync_ptr = (uptr)q ?: context->non_queue_sync_object;             \
-  uptr serial_sync = (uptr)sync_ptr;                                     \
-  uptr concurrent_sync = sync_ptr ? ((uptr)sync_ptr) + sizeof(uptr) : 0; \
-  bool serial_task = context->is_barrier_block || is_queue_serial
+static void DispatchSyncVars(ThreadState* thr, uptr pc, uptr sync_ptr,
+                             bool acquire, bool serial_task) {
+  if (!sync_ptr)
+    return;
+  uptr serial_sync = sync_ptr;
+  uptr concurrent_sync = sync_ptr + sizeof(uptr);
+  if (!acquire) {
+    Release(thr, pc, serial_task ? serial_sync : concurrent_sync);
+    return;
+  }
+  Acquire(thr, pc, serial_sync);
+  if (serial_task)
+    Acquire(thr, pc, concurrent_sync);
+}
+
+void DispatchSyncQueue(ThreadState* thr, uptr pc, void* queue, bool acquire,
+                       bool is_barrier) {
+  for (dispatch_queue_t q = (dispatch_queue_t)queue; q;
+       q = GetTargetQueueFromQueue(q))
+    DispatchSyncVars(thr, pc, (uptr)q, acquire, is_barrier || IsQueueSerial(q));
+}
 
 static void dispatch_sync_pre_execute(ThreadState *thr, uptr pc,
                                       block_context_t *context) {
   uptr submit_sync = (uptr)context;
   Acquire(thr, pc, submit_sync);
 
-  dispatch_queue_t q = context->queue;
-  do {
-    GET_QUEUE_SYNC_VARS(context, q);
-    if (serial_sync) Acquire(thr, pc, serial_sync);
-    if (serial_task && concurrent_sync) Acquire(thr, pc, concurrent_sync);
-
-    if (q) q = GetTargetQueueFromQueue(q);
-  } while (q);
+  if (!context->queue) {
+    DispatchSyncVars(thr, pc, context->non_queue_sync_object, /*acquire=*/true,
+                     context->is_barrier_block);
+    return;
+  }
+  DispatchSyncQueue(thr, pc, context->queue, /*acquire=*/true,
+                    context->is_barrier_block);
 }
 
 static void dispatch_sync_post_execute(ThreadState *thr, uptr pc,
@@ -120,14 +134,13 @@ static void dispatch_sync_post_execute(ThreadState *thr, uptr pc,
   uptr submit_sync = (uptr)context;
   if (context->submitted_synchronously) Release(thr, pc, submit_sync);
 
-  dispatch_queue_t q = context->queue;
-  do {
-    GET_QUEUE_SYNC_VARS(context, q);
-    if (serial_task && serial_sync) Release(thr, pc, serial_sync);
-    if (!serial_task && concurrent_sync) Release(thr, pc, concurrent_sync);
-
-    if (q) q = GetTargetQueueFromQueue(q);
-  } while (q);
+  if (!context->queue) {
+    DispatchSyncVars(thr, pc, context->non_queue_sync_object, /*acquire=*/false,
+                     context->is_barrier_block);
+    return;
+  }
+  DispatchSyncQueue(thr, pc, context->queue, /*acquire=*/false,
+                    context->is_barrier_block);
 }
 
 static void dispatch_callback_wrap(void *param) {

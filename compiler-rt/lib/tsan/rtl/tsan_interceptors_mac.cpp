@@ -24,6 +24,7 @@
 #  include "interception/interception.h"
 #  include "sanitizer_common/sanitizer_addrhashmap.h"
 #  include "tsan_interceptors.h"
+#  include "tsan_interceptors_libdispatch.h"
 #  include "tsan_interface.h"
 #  include "tsan_interface_ann.h"
 
@@ -445,16 +446,26 @@ TSAN_INTERCEPTOR(void, os_unfair_recursive_lock_unlock,
 
 #  if defined(__has_include) && __has_include(<xpc/xpc.h>)
 
+static dispatch_queue_t CurrentDispatchQueue() {
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  return dispatch_get_current_queue();
+#    pragma clang diagnostic pop
+}
+
 TSAN_INTERCEPTOR(void, xpc_connection_set_event_handler,
                  xpc_connection_t connection, xpc_handler_t handler) {
   SCOPED_TSAN_INTERCEPTOR(xpc_connection_set_event_handler, connection,
                           handler);
   xpc_handler_t new_handler = Block_copy(^(xpc_object_t object) {
-    {
-      SCOPED_INTERCEPTOR_RAW(xpc_connection_set_event_handler);
-      Acquire(thr, pc, (uptr)connection);
-    }
+    SCOPED_INTERCEPTOR_RAW(xpc_connection_set_event_handler);
+    Acquire(thr, pc, (uptr)connection);
+    dispatch_queue_t q = CurrentDispatchQueue();
+    DispatchSyncQueue(thr, pc, q, /*acquire=*/true);
+    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();
     handler(object);
+    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();
+    DispatchSyncQueue(thr, pc, q, /*acquire=*/false);
   });
   Release(thr, pc, (uptr)connection);
   REAL(xpc_connection_set_event_handler)(connection, new_handler);
